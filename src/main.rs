@@ -6,8 +6,23 @@ use std::thread;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use ed25519_dalek::{SigningKey, VerifyingKey, Signature, Verifier, Signer};
-use rand::RngCore;
+use ml_dsa::{
+    MlDsa65,
+    SigningKey,
+    VerifyingKey,
+    Signature,
+    Generate,
+    Signer,
+    Verifier,
+    KeyExport,
+    SignatureEncoding,
+};
+
+use ml_dsa::Keypair;
+use ml_dsa::Seed;
+use ml_dsa::EncodedVerifyingKey;
+use ml_dsa::EncodedSignature;
+
 use rand::Rng;
 use serde::{Serialize, Deserialize};
 use hex;
@@ -26,19 +41,16 @@ struct Wallet {
 }
 
 impl Wallet {
-    fn generate() -> Self { // Генерирует новую пару ключей (ed25519)
-        let mut rng = rand::thread_rng();
-        let mut secret = [0u8; 32];
-        rng.fill_bytes(&mut secret);
-        let signing_key = SigningKey::from_bytes(&secret);
-        let verifying_key = signing_key.verifying_key();
+    fn generate() -> Self {
+        let sk = SigningKey::<MlDsa65>::generate();
+        let pk = sk.verifying_key();
+
         Wallet {
-            public_key_hex: hex::encode(verifying_key.to_bytes()),
-            secret_key_hex: hex::encode(signing_key.to_bytes()),
+            public_key_hex: hex::encode(pk.to_bytes()),
+            secret_key_hex: hex::encode(sk.to_bytes()),
         }
     }
 
-    // Загружает кошелёк из файла, если он существует, иначе создаёт новый и сохраняет
     fn load_or_create() -> Self {
         let path = "wallet.json";
         if Path::new(path).exists() {
@@ -56,20 +68,21 @@ impl Wallet {
         std::fs::write("wallet.json", data).expect("Не удалось сохранить wallet.json");
     }
 
-    // Получить SigningKey из hex
-    fn signing_key(&self) -> SigningKey {
+    fn signing_key(&self) -> SigningKey<MlDsa65> {
         let bytes = hex::decode(&self.secret_key_hex).expect("Неверный формат секретного ключа");
-        SigningKey::from_bytes(&bytes.try_into().expect("Неверная длина секретного ключа"))
+        let array: [u8; 32] = bytes.try_into().expect("Неверная длина секретного ключа");
+        let seed = Seed::from(array);
+        SigningKey::<MlDsa65>::from_seed(&seed)
     }
 
-    // Получить VerifyingKey из hex
-    fn _verifying_key(&self) -> VerifyingKey {
+    fn verifying_key(&self) -> VerifyingKey<MlDsa65> {
         let bytes = hex::decode(&self.public_key_hex).expect("Неверный формат публичного ключа");
-        VerifyingKey::from_bytes(&bytes.try_into().expect("Неверная длина публичного ключа"))
-            .expect("Неверный публичный ключ")
+        let encoded = EncodedVerifyingKey::<MlDsa65>::try_from(bytes.as_slice())
+        .expect("Неверный закодированный публичный ключ");
+        VerifyingKey::<MlDsa65>::decode(&encoded)
     }
 
-    fn address(&self) -> String { // Вычислить адрес из публичного ключа (SHA-256)
+    fn address(&self) -> String {
         sha256(&self.public_key_hex)
     }
 }
@@ -87,38 +100,46 @@ struct Transaction {
 }
 
 impl Transaction {
-    /// Создаёт новую транзакцию и подписывает её
-    fn new(signing_key: &SigningKey, to_pub_hex: &str, amount: f64) -> Self {
-        let pub_key_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    fn new(
+        signing_key: &SigningKey<MlDsa65>,
+        to_pub_hex: &str,
+        amount: f64,
+    ) -> Self {
+        let pub_key_hex =
+            hex::encode(signing_key.verifying_key().to_bytes());
+
         let mut tx = Transaction {
             pub_key: pub_key_hex.clone(),
             to: to_pub_hex.to_string(),
             amount,
             signature: String::new(),
         };
-        // Подписываем хеш данных транзакции
+
         let data = tx.data_to_sign();
         let signature = signing_key.sign(data.as_bytes());
         tx.signature = hex::encode(signature.to_bytes());
         tx
     }
 
-    /// Данные для подписи (сериализация без поля signature)
     fn data_to_sign(&self) -> String {
         format!("{}{}{}", self.pub_key, self.to, self.amount)
     }
 
-    /// Проверяет подпись транзакции
     fn verify_signature(&self) -> bool {
-        let pub_bytes = hex::decode(&self.pub_key).expect("Неверный формат публичного ключа");
-        let pub_key = VerifyingKey::from_bytes(
-            &pub_bytes.try_into().expect("Неверная длина публичного ключа")
-        ).expect("Неверный публичный ключ");
+        let pub_bytes = hex::decode(&self.pub_key)
+            .expect("Неверный формат публичного ключа");
+        let encoded = EncodedVerifyingKey::<MlDsa65>::try_from(pub_bytes.as_slice())
+            .expect("Неверный закодированный публичный ключ");
+        let verifying_key = VerifyingKey::<MlDsa65>::decode(&encoded);
+
         let sig_bytes = hex::decode(&self.signature).expect("Неверный формат подписи");
-        let sig_array: [u8; 64] = sig_bytes.try_into().expect("Неверная длина подписи");
-        let signature = Signature::from_bytes(&sig_array);
+        let encoded_sig = EncodedSignature::<MlDsa65>::try_from(sig_bytes.as_slice())
+            .expect("Неверная закодированная подпись");
+        let signature = Signature::<MlDsa65>::decode(&encoded_sig)
+            .expect("Неверная подпись");
+
         let data = self.data_to_sign();
-        pub_key.verify(data.as_bytes(), &signature).is_ok()
+        verifying_key.verify(data.as_bytes(), &signature).is_ok()
     }
 }
 
@@ -133,7 +154,6 @@ struct Block {
 }
 
 impl Block {
-    /// Создаёт новый блок (без хеша, будет вычислен при майнинге)
     fn new(index: u64, transactions: Vec<Transaction>, previous_hash: &str) -> Self {
         Block {
             index,
@@ -145,7 +165,6 @@ impl Block {
         }
     }
 
-    /// Вычисляет хеш блока с учётом текущего nonce
     fn calculate_hash(&self) -> String {
         let data = format!(
             "{}{}{:?}{}{}",
@@ -158,7 +177,6 @@ impl Block {
         sha256(&data)
     }
 
-    /// Майнит блок, перебирая nonce
     fn mine_block(&mut self, difficulty: usize) {
         let target = "0".repeat(difficulty);
         while !self.calculate_hash().starts_with(&target) {
@@ -168,7 +186,6 @@ impl Block {
         println!("⛏️  Блок {} замайнен: nonce = {}, хеш = {}", self.index, self.nonce, self.hash);
     }
 
-    /// Проверяет, что хеш корректен и удовлетворяет сложности
     fn is_valid(&self, difficulty: usize) -> bool {
         let target = "0".repeat(difficulty);
         self.hash == self.calculate_hash() && self.hash.starts_with(&target)
@@ -184,7 +201,6 @@ struct Blockchain {
 }
 
 impl Blockchain {
-    // Создаёт новый блокчейн с генезис-блоком
     fn new(difficulty: usize) -> Self {
         let mut bc = Blockchain {
             chain: Vec::new(),
@@ -200,7 +216,6 @@ impl Blockchain {
         bc
     }
 
-    // Загружает блокчейн из файла, если он существует, иначе создаёт новый
     fn load_or_create(difficulty: usize) -> Self {
         let path = "blockchain.json";
         if Path::new(path).exists() {
@@ -214,42 +229,33 @@ impl Blockchain {
         }
     }
 
-    // Сохраняет блокчейн в файл
     fn save(&self) {
         let data = serde_json::to_string_pretty(self).expect("Ошибка сериализации блокчейна");
         std::fs::write("blockchain.json", data).expect("Не удалось сохранить blockchain.json");
     }
 
-    // Добавляет транзакцию в пул (с проверкой подписи и баланса)
     fn add_transaction(&mut self, tx: Transaction, _wallet: &Wallet) -> bool {
-        // Проверяем подпись
         if !tx.verify_signature() {
             println!("❌ Неверная подпись транзакции");
             return false;
         }
-        // Проверяем баланс
         let from_addr = address_from_public_key_hex(&tx.pub_key);
         let balance = self.get_balance(&from_addr);
         if balance < tx.amount {
             println!("❌ Недостаточно средств! Баланс: {:.2}, запрошено: {:.2}", balance, tx.amount);
             return false;
         }
-        // Проверяем, что отправитель не пытается отправить самому себе
         if tx.pub_key == tx.to {
             println!("❌ Отправка самому себе запрещена");
             return false;
         }
-        // Добавляем в пул
         self.pending_transactions.push(tx);
         println!("✅ Транзакция добавлена в пул");
         true
     }
 
-    // Майнит блок с текущим пулом транзакций
     fn mine_pending_transactions(&mut self, miner_addr: &str) {
-        // Собираем транзакции из пула
         let mut block_transactions = self.pending_transactions.clone();
-        // Добавляем транзакцию-награду (от system к майнеру)
         let reward_tx = Transaction {
             pub_key: "system".to_string(),
             to: miner_addr.to_string(),
@@ -266,22 +272,17 @@ impl Blockchain {
         );
         new_block.mine_block(self.difficulty);
 
-        // Проверяем, что блок валиден
         if !new_block.is_valid(self.difficulty) {
             println!("❌ Ошибка майнинга: блок невалиден");
             return;
         }
 
-        // Добавляем блок в цепочку
         self.chain.push(new_block);
-        // Очищаем пул
         self.pending_transactions.clear();
-        // Сохраняем цепочку на диск
         self.save();
         println!("🎉 Блок {} добавлен в цепочку", self.chain.last().unwrap().index);
     }
 
-    // Получить баланс адреса (адрес – это hex-хеш публичного ключа)
     fn get_balance(&self, address: &str) -> f64 {
         let mut balance = 0.0;
         for block in &self.chain {
@@ -305,7 +306,6 @@ impl Blockchain {
         balance
     }
 
-    // Проверяет целостность всей цепочки
     fn is_chain_valid(&self) -> bool {
         for i in 1..self.chain.len() {
             let current = &self.chain[i];
@@ -318,7 +318,6 @@ impl Blockchain {
                 println!("❌ Блок {} ссылается на неверный предыдущий хеш", i);
                 return false;
             }
-            // Проверяем подписи всех транзакций (кроме system)
             for tx in &current.transactions {
                 if tx.pub_key != "system" && !tx.verify_signature() {
                     println!("❌ Транзакция в блоке {} имеет неверную подпись", i);
@@ -326,7 +325,6 @@ impl Blockchain {
                 }
             }
         }
-        // Проверяем генезис
         if self.chain[0].hash != self.chain[0].calculate_hash() {
             println!("❌ Генезис-блок имеет неверный хеш");
             return false;
@@ -334,12 +332,10 @@ impl Blockchain {
         true
     }
 
-    // Заменяет цепочку на переданную, если она длиннее и валидна
     fn replace_chain(&mut self, new_chain: Vec<Block>) -> bool {
         if new_chain.len() <= self.chain.len() {
             return false;
         }
-        // Проверяем валидность новой цепочки
         let temp_bc = Blockchain {
             chain: new_chain.clone(),
             difficulty: self.difficulty,
@@ -350,30 +346,25 @@ impl Blockchain {
             println!("❌ Полученная цепочка невалидна, отклонена");
             return false;
         }
-        // Заменяем
         self.chain = new_chain;
         self.save();
         println!("🔄 Цепочка обновлена до {} блоков", self.chain.len());
         true
     }
 
-    // Возвращает последний блок
     fn last_block(&self) -> &Block {
         self.chain.last().unwrap()
     }
 
-    // Возвращает все транзакции (для синхронизации)
     fn _get_pending_transactions(&self) -> &Vec<Transaction> {
         &self.pending_transactions
     }
 
-    // Добавляет чужие транзакции в пул (с проверкой)
     fn merge_pending_transactions(&mut self, txs: &[Transaction], _wallet: &Wallet) {
         for tx in txs {
             if tx.pub_key == "system" {
                 continue;
             }
-            // Проверяем, нет ли уже такой транзакции в пуле или в цепочке
             let exists_in_chain = self.chain.iter().any(|b| b.transactions.contains(tx));
             let exists_in_pool = self.pending_transactions.contains(tx);
             if !exists_in_chain && !exists_in_pool {
@@ -397,7 +388,6 @@ fn handle_client(mut stream: TcpStream, blockchain: Arc<Mutex<Blockchain>>, wall
         Ok(0) => return,
         Ok(n) => {
             let request = String::from_utf8_lossy(&buffer[..n]);
-            // Берём только первую строку
             if let Some(line) = request.lines().next() {
                 let response = process_request(line, &blockchain, &wallet);
                 let _ = stream.write_all(response.as_bytes());
@@ -461,14 +451,12 @@ fn process_request(request: &str, blockchain: &Arc<Mutex<Blockchain>>, wallet: &
                         }
                     }
                     if all_valid {
-                        // Сначала собираем подписи транзакций, которые нужно удалить из пула
                         let tx_to_remove: Vec<Transaction> = block.transactions
                         .iter()
                         .filter(|tx| tx.pub_key != "system")
                         .cloned()
                         .collect();
                         bc.chain.push(block);
-                        // Удаляем эти транзакции из пула
                         for tx in tx_to_remove {
                             bc.pending_transactions.retain(|t| t != &tx);
                         }
@@ -583,7 +571,7 @@ fn main() {
     let wallet_guard = wallet.lock().unwrap();
     let my_address = wallet_guard.address();
     println!("👛 Мой адрес: {}", my_address);
-    println!("🔑 Публичный ключ: {}", wallet_guard.public_key_hex);
+    println!("🔑 Публичный ключ: {} (сокр.)", &wallet_guard.public_key_hex[0..64]);
     drop(wallet_guard);
 
     let difficulty = 4;
@@ -635,7 +623,7 @@ fn main() {
         start_server(server_port, bc_server, wallet_server);
     });
 
-    println!("\nМини-блокчейн на Rust");
+    println!("\nМини-блокчейн на Rust (с пост-квантовой подписью ML-DSA)");
     println!("Доступные команды:");
     println!("  balance              - показать текущий баланс");
     println!("  balance <адрес>      - показать баланс адреса");
